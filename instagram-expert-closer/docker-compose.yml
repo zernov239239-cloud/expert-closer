@@ -1,0 +1,133 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: expert_closer_db
+    environment:
+      POSTGRES_USER: expert_closer
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-expert_closer_2024}
+      POSTGRES_DB: expert_closer
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - expert_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U expert_closer"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: expert_closer_redis
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-expert_redis_2024}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - expert_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    container_name: expert_closer_backend
+    environment:
+      - DATABASE_URL=postgresql://expert_closer:${DB_PASSWORD:-expert_closer_2024}@postgres:5432/expert_closer
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-expert_redis_2024}@redis:6379/0
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_ADMIN_ID=${TELEGRAM_ADMIN_ID}
+      - GOOGLE_SHEETS_CREDENTIALS=/app/credentials/google_credentials.json
+      - TINKOFF_CARD=${TINKOFF_CARD:-2200702124480521}
+      - TINKOFF_PHONE=${TINKOFF_PHONE:-+79516682633}
+    volumes:
+      - ./backend:/app
+      - ./credentials:/app/credentials
+      - ./data:/app/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - expert_network
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  celery_worker:
+    build: ./backend
+    container_name: expert_closer_celery
+    environment:
+      - DATABASE_URL=postgresql://expert_closer:${DB_PASSWORD:-expert_closer_2024}@postgres:5432/expert_closer
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-expert_redis_2024}@redis:6379/0
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+    volumes:
+      - ./backend:/app
+      - ./credentials:/app/credentials
+      - ./data:/app/data
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - expert_network
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=5
+
+  celery_beat:
+    build: ./backend
+    container_name: expert_closer_beat
+    environment:
+      - DATABASE_URL=postgresql://expert_closer:${DB_PASSWORD:-expert_closer_2024}@postgres:5432/expert_closer
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-expert_redis_2024}@redis:6379/0
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - expert_network
+    command: celery -A app.workers.celery_app beat --loglevel=info
+
+  playwright:
+    build: ./playwright
+    container_name: expert_closer_playwright
+    environment:
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-expert_redis_2024}@redis:6379/0
+    volumes:
+      - ./playwright:/app
+      - ./data/instagram_sessions:/app/sessions
+    depends_on:
+      - redis
+    networks:
+      - expert_network
+    command: python browser_pool.py
+
+  nginx:
+    image: nginx:alpine
+    container_name: expert_closer_nginx
+    volumes:
+      - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - backend
+    networks:
+      - expert_network
+
+networks:
+  expert_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
